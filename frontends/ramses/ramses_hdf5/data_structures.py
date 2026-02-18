@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from yt.data_objects.static_output import Dataset
+from yt.data_objects.particle_filters import add_particle_filter
 from yt.data_objects.index_subobjects.octree_subset import OctreeSubset
 from yt.data_objects.field_data import YTFieldData
 from yt.funcs import mylog, setdefaultattr
@@ -30,8 +31,11 @@ from .const import (
     NUM_ZONES_DS,
     OCTREE_GROUP,
     PARAMETERS_GROUP,
+    PARTICLES_GROUP,
     PARTIAL_COVERAGE_DS,
 )
+
+from yt.frontends.ramses.definitions import particle_families
 
 
 class RAMSESHDF5Subset(OctreeSubset):
@@ -204,36 +208,65 @@ class RAMSESHDF5Index(OctreeIndex):
             yield YTDataChunk(dobj, "io", [subset], None, cache=cache)
 
     def _detect_output_fields(self):
-        fl = []
+        fluid_fl = []
+        part_fl = []
         with h5py.File(self.ds.parameter_filename, mode="r") as hf:
-            if HYDRO_LEVELS_GROUP.strip("/") not in hf:
-                self.field_list = []
-                self.fluid_field_list = []
-                self.particle_field_list = []
-                return
-            hg = hf[HYDRO_LEVELS_GROUP]
-            # Scan just the first available level and cpu to collect field names.
-            lvl_keys = sorted(hg.keys())
-            if not lvl_keys:
-                self.field_list = []
-                self.fluid_field_list = []
-                self.particle_field_list = []
-                return
-            glvl = hg[lvl_keys[0]]
-            cpu_keys = sorted(glvl.keys())
-            if not cpu_keys:
-                self.field_list = []
-                self.fluid_field_list = []
-                self.particle_field_list = []
-                return
-            gcpu = glvl[cpu_keys[0]]
-            for ftype in gcpu.keys():
-                for fname in gcpu[ftype].keys():
-                    fl.append((str(ftype), str(fname)))
+            # Fluid fields
+            if HYDRO_LEVELS_GROUP.strip("/") in hf:
+                hg = hf[HYDRO_LEVELS_GROUP]
+                # Scan just the first available level and cpu to collect field names.
+                lvl_keys = sorted(hg.keys())
+                if lvl_keys:
+                    glvl = hg[lvl_keys[0]]
+                    cpu_keys = sorted(glvl.keys())
+                    if cpu_keys:
+                        gcpu = glvl[cpu_keys[0]]
+                        for ftype in gcpu.keys():
+                            for fname in gcpu[ftype].keys():
+                                fluid_fl.append((str(ftype), str(fname)))
 
-        self.field_list = fl
-        self.fluid_field_list = fl
-        self.particle_field_list = []
+            # Particle fields are stored under /particles/cpu_XXXXX/<ptype>/<field>
+            if PARTICLES_GROUP.strip("/") in hf:
+                pg = hf[PARTICLES_GROUP]
+                for cpu_key in pg.keys():
+                    gcpu_p = pg[cpu_key]
+                    for ptype in gcpu_p.keys():
+                        gptype = gcpu_p[ptype]
+                        for fname in gptype.keys():
+                            part_fl.append((str(ptype), str(fname)))
+
+        # Particle fields can appear for only a subset of CPUs (e.g. sinks), so
+        # de-duplicate here.
+        part_fl = sorted(set(part_fl))
+        fluid_fl = sorted(set(fluid_fl))
+
+        self.fluid_field_list = fluid_fl
+        self.particle_field_list = part_fl
+        self.field_list = self.particle_field_list + self.fluid_field_list
+
+    def _get_particle_type_counts(self):
+        npart: dict[str, int] = {k: 0 for k in getattr(self.ds, "particle_types", ())}
+        with h5py.File(self.ds.parameter_filename, mode="r") as hf:
+            if PARTICLES_GROUP.strip("/") not in hf:
+                return npart
+            pg = hf[PARTICLES_GROUP]
+            for cpu_key in pg.keys():
+                gcpu = pg[cpu_key]
+                for ptype in gcpu.keys():
+                    # Count based on particle_position_x if present, else first dataset.
+                    gptype = gcpu[ptype]
+                    if "particle_position_x" in gptype:
+                        npart[str(ptype)] = npart.get(str(ptype), 0) + int(
+                            gptype["particle_position_x"].shape[0]
+                        )
+                    else:
+                        first = next(iter(gptype.keys()), None)
+                        if first is None:
+                            continue
+                        npart[str(ptype)] = npart.get(str(ptype), 0) + int(
+                            gptype[first].shape[0]
+                        )
+        return npart
 
 
 class RAMSESHDF5Dataset(Dataset):
@@ -327,6 +360,18 @@ class RAMSESHDF5Dataset(Dataset):
 
             self._default_fluid_type = str(meta.attrs.get("default_fluid_type", "gas"))
 
+            # Particle types present in this file
+            ptypes: list[str] = []
+            if PARTICLES_GROUP.strip("/") in hf:
+                pg = hf[PARTICLES_GROUP]
+                found: set[str] = set()
+                for cpu_key in pg.keys():
+                    for ptype in pg[cpu_key].keys():
+                        found.add(str(ptype))
+                ptypes = sorted(found)
+
+        self.particle_types = self.particle_types_raw = tuple(ptypes)
+
         # periodicity: assume periodic unless specified
         self._periodicity = (True, True, True)
 
@@ -363,3 +408,33 @@ class RAMSESHDF5Dataset(Dataset):
     def _setup_domain(self):
         # Required by base class; domain edges already set.
         pass
+
+    def create_field_info(self, *args, **kwargs):
+        """Extend create_field_info to add RAMSES particle-family filters.
+
+        This mirrors `yt.frontends.ramses.data_structures.RAMSESDataset.create_field_info`.
+        """
+
+        super().create_field_info(*args, **kwargs)
+
+        # Register particle filters (DM/star/cloud/dust/tracers...) if the
+        # underlying "io" particle_family field is available.
+        if ("io", "particle_family") in getattr(self, "field_list", []):
+            for fname, value in particle_families.items():
+
+                def loc(val):
+                    def closure(pfilter, data):
+                        return data[pfilter.filtered_type, "particle_family"] == val
+
+                    return closure
+
+                add_particle_filter(
+                    fname,
+                    loc(value),
+                    filtered_type="io",
+                    requires=["particle_family"],
+                )
+
+            for k in particle_families.keys():
+                mylog.info("Adding particle_type: %s", k)
+                self.add_particle_filter(f"{k}")

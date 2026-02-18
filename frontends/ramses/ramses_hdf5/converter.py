@@ -24,6 +24,7 @@ from .const import (
     NUM_ZONES_DS,
     OCTREE_GROUP,
     PARAMETERS_GROUP,
+    PARTICLES_GROUP,
     PARTIAL_COVERAGE_DS,
 )
 
@@ -298,6 +299,72 @@ def convert_ramses_output_to_hdf5(
                             except Exception:
                                 units = ""
                             dset.attrs["units"] = str(units)
+
+        # Particle data (per cpu, per particle handler type)
+        #
+        # Native RAMSES stores all particles in the "io" ptype, with a
+        # `particle_family` integer field used to define derived particle types
+        # (DM, star, cloud, tracers, ...). To mirror this, we export all
+        # on-disk particle fields detected by yt for each particle handler.
+        particles_g = hf.require_group(PARTICLES_GROUP)
+
+        class _SubsetStub:
+            __slots__ = ("domain",)
+
+            def __init__(self, domain):
+                self.domain = domain
+
+        # Export per cpu so runtime chunking stays cheap.
+        # Ensure deterministic CPU ordering (important for sink handlers, which
+        # guard against duplicate reads using a dataset-level flag).
+        if hasattr(ds, "_sink_file_flag"):
+            ds._sink_file_flag = False
+
+        for domain in sorted(ds.index.domains, key=lambda d: int(d.domain_id)):
+            cpu = int(domain.domain_id)
+            if cpu < 1 or cpu > ncpu:
+                continue
+
+            if not getattr(domain, "particle_handlers", None):
+                continue
+
+            gcpu = particles_g.require_group(f"cpu_{cpu:05d}")
+            subset = _SubsetStub(domain)
+
+            for ph in domain.particle_handlers:
+                ptype = str(ph.ptype)
+                count = int(ph.local_particle_count)
+                if count == 0:
+                    continue
+
+                # Field list is encoded in the header/descriptor.
+                pfields = list(ph.field_offsets.keys())
+                if not pfields:
+                    continue
+
+                # Read the fields from disk using yt's native handler.
+                # This already normalizes particle positions to boxlen.
+                data = ph.reader(subset, pfields, count)
+
+                gptype = gcpu.require_group(ptype)
+                for (ft, name), arr in data.items():
+                    # Sanity: only store fields belonging to this ptype.
+                    if str(ft) != ptype:
+                        continue
+
+                    dset = gptype.create_dataset(
+                        str(name),
+                        data=np.asarray(arr),
+                        compression=compression,
+                        compression_opts=compression_opts,
+                        shuffle=True,
+                        chunks=True,
+                    )
+                    try:
+                        units = ds.field_info[(ptype, str(name))].units
+                    except Exception:
+                        units = ""
+                    dset.attrs["units"] = str(units)
 
         hf.flush()
 

@@ -6,11 +6,93 @@ from yt.utilities.io_handler import BaseIOHandler
 from yt.utilities.logger import ytLogger as mylog
 from yt.utilities.on_demand_imports import _h5py as h5py
 
-from .const import HYDRO_LEVELS_GROUP
+from .const import HYDRO_LEVELS_GROUP, PARTICLES_GROUP
 
 
 class IOHandlerRAMSESHDF5(BaseIOHandler):
     _dataset_type = "ramses_hdf5"
+
+    def _read_particle_coords(self, chunks, ptf):
+        chunks = list(chunks)
+        subsets = [obj for chunk in chunks for obj in chunk.objs]
+        if len(subsets) == 0:
+            return
+
+        with h5py.File(self.ds.parameter_filename, mode="r") as hf:
+            if PARTICLES_GROUP.strip("/") not in hf:
+                return
+            pg = hf[PARTICLES_GROUP]
+
+            for subset in subsets:
+                cpu = int(subset.domain_id)
+                cpu_key = f"cpu_{cpu:05d}"
+                if cpu_key not in pg:
+                    continue
+                gcpu = pg[cpu_key]
+
+                for ptype in sorted(ptf):
+                    if ptype not in gcpu:
+                        continue
+                    gptype = gcpu[ptype]
+
+                    # Prefer scalar position components.
+                    if (
+                        "particle_position_x" in gptype
+                        and "particle_position_y" in gptype
+                        and "particle_position_z" in gptype
+                    ):
+                        x = np.asarray(gptype["particle_position_x"], dtype="float64")
+                        y = np.asarray(gptype["particle_position_y"], dtype="float64")
+                        z = np.asarray(gptype["particle_position_z"], dtype="float64")
+                    else:
+                        # No positions -> cannot yield coords
+                        continue
+
+                    yield ptype, (x, y, z), 0.0
+
+    def _read_particle_fields(self, chunks, ptf, selector):
+        chunks = list(chunks)
+        subsets = [obj for chunk in chunks for obj in chunk.objs]
+        if len(subsets) == 0:
+            return
+
+        with h5py.File(self.ds.parameter_filename, mode="r") as hf:
+            if PARTICLES_GROUP.strip("/") not in hf:
+                return
+            pg = hf[PARTICLES_GROUP]
+
+            for subset in subsets:
+                cpu = int(subset.domain_id)
+                cpu_key = f"cpu_{cpu:05d}"
+                if cpu_key not in pg:
+                    continue
+                gcpu = pg[cpu_key]
+
+                for ptype, field_list in sorted(ptf.items()):
+                    if ptype not in gcpu:
+                        continue
+                    gptype = gcpu[ptype]
+
+                    if (
+                        "particle_position_x" not in gptype
+                        or "particle_position_y" not in gptype
+                        or "particle_position_z" not in gptype
+                    ):
+                        continue
+
+                    x = np.asarray(gptype["particle_position_x"], dtype="float64")
+                    y = np.asarray(gptype["particle_position_y"], dtype="float64")
+                    z = np.asarray(gptype["particle_position_z"], dtype="float64")
+
+                    mask = selector.select_points(x, y, z, 0.0)
+                    if mask is None:
+                        continue
+
+                    for field in field_list:
+                        if field not in gptype:
+                            continue
+                        data = np.asarray(gptype[field])
+                        yield (ptype, field), data[mask]
 
     def _read_fluid_selection(self, chunks, selector, fields, size):
         chunks = list(chunks)

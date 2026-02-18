@@ -71,6 +71,21 @@ sp = ds.sphere(c, (0.1, "code_length"))
 sp.get_data(fields)
 print("sphere density mean:", float(sp[("gas", "density")].mean()))
 
+# Optional particle-family smoke test (set PART=1)
+if os.environ.get("PART", "0") == "1":
+    ad = ds.all_data()
+    if ("io", "particle_family") in ds.field_list:
+        for ptype in ("DM", "star", "cloud", "dust"):
+            if ptype not in ds.particle_types:
+                continue
+            n = ad[ptype, "particle_position_x"].size
+            print(ptype, "count:", n)
+            if n:
+                v = ad[ptype, "particle_velocity_x"]
+                print(ptype, "vx min/max:", float(v.min()), float(v.max()))
+    else:
+        print("No ('io','particle_family') field; skipping DM/star/cloud filters")
+
 print("Making SlicePlot")
 slc = yt.SlicePlot(ds, "z", ("gas", "density"))
 slc.set_log(("gas", "density"), True)

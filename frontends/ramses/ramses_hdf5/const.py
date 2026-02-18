@@ -14,6 +14,9 @@ AMR_LEVELS_GROUP = "/amr/levels"  # contains groups per level index (relative to
 HYDRO_GROUP = "/hydro"  # stores on-disk fluid fields as (ncache, 8) blocks per cpu+level
 HYDRO_LEVELS_GROUP = "/hydro/levels"  # contains groups per level index
 
+# Particle storage
+PARTICLES_GROUP = "/particles"  # contains groups per cpu then particle type
+
 # Dataset names under /amr
 AMR_POS_DS = "pos"  # float64, (ngrid, 3) for each cpu within each level group
 
