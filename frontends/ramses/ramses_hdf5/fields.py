@@ -25,56 +25,11 @@ class RAMSESHDF5FieldInfo(RAMSESFieldInfo):
         return False
 
     def setup_fluid_fields(self):
-        """Set up derived fluid fields without relying on sidecar files."""
+        """Set up RAMSES fluid fields for self-contained HDF5 outputs.
 
-        def _temperature_over_mu(field, data):
-            rv = data["gas", "pressure"] / data["gas", "density"]
-            rv *= mass_hydrogen_cgs / boltzmann_constant_cgs
-            return rv
+        This relies on the base RAMSES frontend for known field aliases and
+        derived fields (including magnetic fields). Cooling-table-dependent
+        fields are disabled via `create_cooling_fields()`.
+        """
 
-        self.add_field(
-            ("gas", "temperature_over_mu"),
-            sampling_type="cell",
-            function=_temperature_over_mu,
-            units=self.ds.unit_system["temperature"],
-        )
-
-        # Cooling tables are not embedded in the self-contained format (yet).
-        found_cooling_fields = False
-
-        if found_cooling_fields:
-
-            def _temperature(field, data):
-                return data["gas", "temperature_over_mu"] * data["gas", "mu"]
-
-        else:
-
-            def _temperature(field, data):
-                if not isinstance(data, FieldDetector):
-                    warnings.warn(
-                        "Trying to calculate temperature but cooling tables are not "
-                        "available in RAMSES-HDF5 outputs. yt will return T/µ instead "
-                        "of T — this is equivalent to assuming µ=1.0.",
-                        category=RuntimeWarning,
-                        stacklevel=1,
-                    )
-                return data["gas", "temperature_over_mu"]
-
-        self.add_field(
-            ("gas", "temperature"),
-            sampling_type="cell",
-            function=_temperature,
-            units=self.ds.unit_system["temperature"],
-        )
-
-        self.species_names = [
-            known_species_names[fn]
-            for ft, fn in self.field_list
-            if fn in known_species_names
-        ]
-
-        # Magnetic/gravity derived fields are safe to construct based on field presence.
-        if ("gas", "magnetic_field_x_left") in self:
-            self.create_magnetic_fields()
-        if ("gravity", "Potential") in self:
-            self.create_gravity_fields()
+        super().setup_fluid_fields()

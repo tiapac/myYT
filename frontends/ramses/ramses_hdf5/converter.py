@@ -256,13 +256,30 @@ def convert_ramses_output_to_hdf5(
                 offsets = np.asarray(fh.offset)
                 level_count = np.asarray(fh.level_count)
 
+                # yt's RAMSES HydroFieldFileHandler bookkeeping arrays are not
+                # consistent across outputs/versions: sometimes they are indexed
+                # by absolute RAMSES level (shape[1] ~= nlevelmax/levelmax), and
+                # sometimes they are already relative to ds.min_level
+                # (shape[1] == n_levels). Handle both.
+                if level_count.ndim != 2 or offsets.ndim != 2:
+                    raise RuntimeError(
+                        f"Unexpected hydro handler array shapes: level_count={level_count.shape} offset={offsets.shape}"
+                    )
+
                 with FortranFile(fh.fname) as fd:
                     # Skip headers
                     fd.skip(len(fh.attrs))
 
                     for lvl_rel in range(n_levels):
-                        nc = int(level_count[cpu - 1, lvl_rel])
-                        off = int(offsets[cpu - 1, lvl_rel])
+                        if level_count.shape[1] == n_levels:
+                            lvl_idx = lvl_rel
+                        else:
+                            lvl_idx = int(lvl_rel + min_level)
+                            if lvl_idx < 0 or lvl_idx >= level_count.shape[1]:
+                                continue
+
+                        nc = int(level_count[cpu - 1, lvl_idx])
+                        off = int(offsets[cpu - 1, lvl_idx])
                         if nc == 0 or off < 0:
                             continue
 

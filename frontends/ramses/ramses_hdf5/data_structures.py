@@ -38,6 +38,17 @@ from .const import (
 from yt.frontends.ramses.definitions import particle_families
 
 
+class RAMSESHDF5Domain:
+    """Minimal domain object for OctreeSubset initialization.
+
+    OctreeSubset expects a `domain` object with `domain_id` and `ds`.
+    """
+
+    def __init__(self, ds, domain_id: int):
+        self.ds = ds
+        self.domain_id = int(domain_id)
+
+
 class RAMSESHDF5Subset(OctreeSubset):
     """OctreeSubset implementation for RAMSES-HDF5 datasets.
 
@@ -46,38 +57,39 @@ class RAMSESHDF5Subset(OctreeSubset):
     """
 
     _domain_offset = 1
+    _block_order = "F"
 
     def __init__(
         self,
         base_region,
+        domain,
         ds,
         oct_handler,
-        domain_id: int,
         num_zones=2,
         num_ghost_zones=0,
+        base_grid=None,
     ):
-        self._num_zones = num_zones
+        super().__init__(base_region, domain, ds, num_zones=num_zones, num_ghost_zones=num_ghost_zones)
         self.field_data = YTFieldData()
         self.field_parameters = {}
-        self.ds = ds
         self._oct_handler = oct_handler
-        self.domain_id = int(domain_id)
-        self._last_mask = None
-        self._last_selector_id = None
         self._current_particle_type = "io"
         self._current_fluid_type = self.ds.default_fluid_type
-        self.base_region = base_region
-        self.base_selector = base_region.selector
-        self._num_ghost_zones = num_ghost_zones
 
         if num_ghost_zones > 0:
             if not all(ds.periodicity):
-                mylog.warning(
-                    "Ghost zones will wrongly assume the domain to be periodic."
+                mylog.warning("Ghost zones will wrongly assume the domain to be periodic.")
+            # For octree raytracing, yt expects ghost-zone subsets to expose a
+            # non-ghosted base grid via `_base_grid`.
+            if base_grid is None:
+                base_grid = RAMSESHDF5Subset(
+                    base_region,
+                    domain,
+                    ds,
+                    oct_handler,
+                    num_zones=num_zones,
+                    num_ghost_zones=0,
                 )
-            base_grid = RAMSESHDF5Subset(
-                base_region, ds, oct_handler, domain_id=self.domain_id, num_zones=num_zones
-            )
             self._base_grid = base_grid
 
     @property
@@ -91,23 +103,65 @@ class RAMSESHDF5Subset(OctreeSubset):
     def retrieve_ghost_zones(self, ngz, fields, smoothed=False):
         if smoothed:
             mylog.warning(
-                "%s.retrieve_ghost_zones was called with `smoothed=True`, which is not supported; ignoring.",
-                self,
+                "RAMSESHDF5Subset.retrieve_ghost_zones was called with smoothed=True; ignoring."
             )
             smoothed = False
+
+        _subset_with_gz = getattr(self, "_subset_with_gz", {})
         try:
-            new_subset = self._subset_with_gz
-            mylog.debug("Reusing previous subset with ghost zones.")
-        except AttributeError:
+            new_subset = _subset_with_gz[ngz]
+            mylog.debug(
+                "Reusing previous subset with %s ghost zones for domain %s",
+                ngz,
+                self.domain_id,
+            )
+        except KeyError:
             new_subset = RAMSESHDF5Subset(
                 self.base_region,
+                self.domain,
                 self.ds,
                 self.oct_handler,
-                self._num_zones,
+                num_zones=self._num_zones,
                 num_ghost_zones=ngz,
+                base_grid=self,
             )
-            self._subset_with_gz = new_subset
+            _subset_with_gz[ngz] = new_subset
+
+        # Cache the fields (mirrors native RAMSES behavior)
+        new_subset.get_data(fields)
+        self._subset_with_gz = _subset_with_gz
         return new_subset
+
+    @property
+    def fwidth(self):
+        fwidth = super().fwidth
+        if self._num_ghost_zones > 0:
+            fwidth = fwidth.reshape(-1, 8, 3)
+            n_oct = fwidth.shape[0]
+            new_fwidth = np.zeros((n_oct, self.nz**3, 3), dtype=fwidth.dtype)
+            new_fwidth[:, :, :] = fwidth[:, 0:1, :]
+            fwidth = new_fwidth.reshape(-1, 3)
+        return fwidth
+
+    @property
+    def fcoords(self):
+        num_ghost_zones = self._num_ghost_zones
+        if num_ghost_zones == 0:
+            return super().fcoords
+
+        oh = self.oct_handler
+        indices = oh.fill_index(self.selector).reshape(-1, 8)
+        oct_inds, cell_inds = oh.fill_octcellindex_neighbours(
+            self.selector, self._num_ghost_zones
+        )
+
+        n_per_oct = self.nz**3
+        oct_inds = oct_inds.reshape(-1, n_per_oct)
+        cell_inds = cell_inds.reshape(-1, n_per_oct)
+
+        inds = indices[oct_inds, cell_inds]
+        fcoords = self.ds.arr(oh.fcoords(self.selector)[inds].reshape(-1, 3), "unitary")
+        return fcoords
 
 
 class RAMSESHDF5Index(OctreeIndex):
@@ -117,6 +171,7 @@ class RAMSESHDF5Index(OctreeIndex):
 
     def _initialize_oct_handler(self):
         ncpu = int(self.ds.parameters.get("ncpu", 1))
+        self.domains = [RAMSESHDF5Domain(self.ds, i + 1) for i in range(ncpu)]
         # Rebuild a sparse RAMSES octree from stored AMR grid centers.
         oh = RAMSESOctreeContainer(
             self.ds.domain_dimensions / 2,
@@ -183,9 +238,9 @@ class RAMSESHDF5Index(OctreeIndex):
                 subsets.append(
                     RAMSESHDF5Subset(
                         base_region,
+                        self.domains[cpu - 1],
                         self.dataset,
                         self.oct_handler,
-                        domain_id=cpu,
                         num_zones=self.ds.num_zones,
                         num_ghost_zones=dobj._num_ghost_zones,
                     )
@@ -200,7 +255,11 @@ class RAMSESHDF5Index(OctreeIndex):
     def _chunk_spatial(self, dobj, ngz, sort=None, preload_fields=None):
         sobjs = getattr(dobj._current_chunk, "objs", dobj._chunk_info)
         for og in sobjs:
-            yield YTDataChunk(dobj, "spatial", [og], None)
+            if ngz > 0:
+                g = og.retrieve_ghost_zones(ngz, [], smoothed=True)
+            else:
+                g = og
+            yield YTDataChunk(dobj, "spatial", [g], None)
 
     def _chunk_io(self, dobj, cache=True, local_only=False):
         oobjs = getattr(dobj._current_chunk, "objs", dobj._chunk_info)
@@ -214,13 +273,13 @@ class RAMSESHDF5Index(OctreeIndex):
             # Fluid fields
             if HYDRO_LEVELS_GROUP.strip("/") in hf:
                 hg = hf[HYDRO_LEVELS_GROUP]
-                # Scan just the first available level and cpu to collect field names.
-                lvl_keys = sorted(hg.keys())
-                if lvl_keys:
-                    glvl = hg[lvl_keys[0]]
-                    cpu_keys = sorted(glvl.keys())
-                    if cpu_keys:
-                        gcpu = glvl[cpu_keys[0]]
+                # RAMSES outputs can have field handlers that are absent for a
+                # given (level, cpu) pair; scan all stored blocks to build a
+                # complete field list.
+                for lvl_key in sorted(hg.keys()):
+                    glvl = hg[lvl_key]
+                    for cpu_key in sorted(glvl.keys()):
+                        gcpu = glvl[cpu_key]
                         for ftype in gcpu.keys():
                             for fname in gcpu[ftype].keys():
                                 fluid_fl.append((str(ftype), str(fname)))
